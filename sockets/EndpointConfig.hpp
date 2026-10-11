@@ -22,7 +22,7 @@ concept IPEndpointConfigC = requires(T t) {
   { t.recvBufferKB() } -> std::convertible_to<std::uint32_t>;
   { t.ioLogging() } -> std::convertible_to<IOloggingConfig>;
   {
-    t.maxMessagesPerSecond()
+    t.msgsPerSecondSendThrottle()
   } -> std::convertible_to<std::optional<std::uint32_t>>;
 };
 
@@ -43,7 +43,7 @@ struct IPEndpointConfig {
   std::string _interface{};
   std::uint32_t _recvBufferKB{1};
   IOloggingConfig _ioLogging{};
-  std::optional<std::uint32_t> _maxMessagesPerSecond{0};
+  std::optional<std::uint32_t> _msgsPerSecondSendThrottle{0};
 
 public:
   IPEndpointConfig() {}
@@ -54,14 +54,14 @@ public:
       std::optional<std::uint32_t> messagesPerSecond = std::nullopt)
       : _name{name}, _host{host}, _port{port}, _interface{interface},
         _recvBufferKB{recvBufferKB}, _ioLogging{ioLogging},
-        _maxMessagesPerSecond{0}
+        _msgsPerSecondSendThrottle{0}
 
   {}
 
   IPEndpointConfig(const IPEndpointConfigC auto &config)
       : _name{config.name()}, _host{config.host()}, _port{config.port()},
         _interface{config.interface()}, _ioLogging{config.ioLogging()},
-        _maxMessagesPerSecond{config.maxMessagesPerSecond()} {}
+        _msgsPerSecondSendThrottle{config.msgsPerSecondSendThrottle()} {}
 
   auto &name() const { return _name; }
 
@@ -75,7 +75,7 @@ public:
 
   auto &ioLogging() const { return _ioLogging; }
 
-  auto maxMessagesPerSecond() const { return _maxMessagesPerSecond; }
+  auto msgsPerSecondSendThrottle() const { return _msgsPerSecondSendThrottle; }
 };
 
 struct HttpEndpointConfig : public IPEndpointConfig {

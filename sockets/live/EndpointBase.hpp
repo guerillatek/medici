@@ -27,10 +27,10 @@ public:
                                         DisconnectedHandlerT,
                                         onActiveHandler},
         _connectionManager{config, endpointPollManager, *this, connectionType} {
-    if (config.maxMessagesPerSecond() &&
-        config.maxMessagesPerSecond().value() > 0) {
+    if (config.msgsPerSecondSendThrottle() &&
+        config.msgsPerSecondSendThrottle().value() > 0) {
       _activeTimeBuffer = std::chrono::nanoseconds(
-          1000000000 / config.maxMessagesPerSecond().value());
+          1000000000 / config.msgsPerSecondSendThrottle().value());
     }
   }
 
@@ -112,8 +112,7 @@ protected:
 
   bool timeBufferPending() {
     if (_activeTimeBuffer.has_value()) {
-      if (this->getClock()() - _lastSendTime >=
-          _activeTimeBuffer.value()) {
+      if (this->getClock()() - _lastSendTime >= _activeTimeBuffer.value()) {
         _activeTimeBuffer = std::nullopt;
         return false;
       }
