@@ -239,6 +239,26 @@ public:
     return {};
   }
 
+  template <CallableC T> Expected dispatchAction(T &&action) {
+    // Only execute inline when invoked from the thread actively hosting the
+    // queue; otherwise defer to postAction.
+    if (_activeThreadId && (std::this_thread::get_id() == *_activeThreadId)) {
+      if (_preparedEntry) {
+        // Consume the prepared payload entry just like a posted action would,
+        // destroying the payload once the action has run.
+        auto preparedEntry = *_preparedEntry;
+        _preparedEntry.reset();
+        auto result = action();
+        if (preparedEntry.payloadDeleteFunction) {
+          preparedEntry.payloadDeleteFunction();
+        }
+        return result;
+      }
+      return action();
+    }
+    return postAction<T>(std::forward<T>(action));
+  }
+
   template <AsyncCallableC T> Expected postAsyncAction(T &&action) {
 
     if (_preparedEntry) {
@@ -506,6 +526,10 @@ private:
 
   Expected postAction(const CallableT &action) override {
     return postAction<CallableT>(CallableT{action});
+  }
+
+  Expected dispatchAction(const CallableT &action) override {
+    return dispatchAction<CallableT>(CallableT{action});
   }
 
   Expected postPrecisionTimedAction(TimePoint timePoint,

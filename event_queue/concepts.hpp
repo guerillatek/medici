@@ -25,6 +25,7 @@ public:
   virtual ~IEventQueue() = default;
   virtual Expected postAsyncAction(const AsyncCallableT &action) = 0;
   virtual Expected postAction(const CallableT &action) = 0;
+  virtual Expected dispatchAction(const CallableT &action) = 0;
   virtual Expected postPrecisionTimedAction(TimePoint timePoint,
                                             const CallableT &action) = 0;
   virtual Expected postIdleTimedAction(TimePoint timePoint,
@@ -50,6 +51,7 @@ template <typename T>
 concept EventQueueC = requires(T t) {
   { t.postAsyncAction(AsyncCallableT{}) } -> std::same_as<Expected>;
   { t.postAction(CallableT{}) } -> std::same_as<Expected>;
+  { t.dispatchAction(CallableT{}) } -> std::same_as<Expected>;
   {
     t.postPrecisionTimedAction(TimePoint{}, CallableT{})
   } -> std::same_as<Expected>;

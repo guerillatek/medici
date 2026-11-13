@@ -77,7 +77,7 @@ private:
   IEndpointEventDispatch &_endPointDispatch;
   ConnectionType _connectionType;
   TimePoint _createTime;
-  int _fd;
+  int _fd{0};
   int _fdRegistrations{0};
 };
 

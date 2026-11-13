@@ -280,4 +280,51 @@ BOOST_AUTO_TEST_CASE(MULTI_PRODUCER_PAYLOAD_RUN_TEST) {
   BOOST_CHECK(_asyncAttempts > 0);
 }
 
+BOOST_AUTO_TEST_CASE(DISPATCH_ACTION_TEST) {
+  using namespace medici::event_queue;
+  const auto hostThreadId = std::this_thread::get_id();
+  bool inlineDispatched = false;
+  bool deferredDispatched = false;
+  std::thread::id deferredThreadId{};
+
+  auto producer = std::thread([&, this]() {
+    while (!_eventQueue.isActive()) {
+      std::this_thread::sleep_for(std::chrono::microseconds{1});
+    }
+    // Called off the hosting thread; must defer to postAction and run
+    // on the hosting thread.
+    _eventQueue.dispatchAction([&]() -> medici::Expected {
+      deferredThreadId = std::this_thread::get_id();
+      deferredDispatched = true;
+      return {};
+    });
+  });
+
+  _eventQueue.postAction([&, this]() -> medici::Expected {
+    // Running on the hosting thread; dispatchAction must execute inline.
+    bool executed = false;
+    auto result = _eventQueue.dispatchAction([&executed]() -> medici::Expected {
+      executed = true;
+      return {};
+    });
+    inlineDispatched = executed;
+    return result;
+  });
+
+  _eventQueue.postAsyncAction([&, this]() -> AsyncExpected {
+    if (!inlineDispatched || !deferredDispatched) {
+      return false;
+    }
+    _eventQueue.stop();
+    return true;
+  });
+
+  BOOST_CHECK(_eventQueue.start());
+  producer.join();
+
+  BOOST_CHECK(inlineDispatched);
+  BOOST_CHECK(deferredDispatched);
+  BOOST_CHECK(deferredThreadId == hostThreadId);
+}
+
 BOOST_AUTO_TEST_SUITE_END();

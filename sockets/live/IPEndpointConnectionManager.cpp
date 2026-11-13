@@ -347,6 +347,8 @@ Expected IPEndpointConnectionManager::open() {
 
     if (setsockopt(_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) ==
         -1) {
+      ::close(_fd);
+      _fd = 0;
       return std::unexpected(
           std::format("Failed to set membership options on multicast "
                       "connection, errno={}, name={}",
@@ -364,8 +366,13 @@ Expected IPEndpointConnectionManager::open() {
   };
 
   if (_connectionType != ConnectionType::SSL) {
-    return _endPointPollManager.registerEndpoint(_fd, _endPointDispatch,
-                                                 _config);
+    auto registered =
+        _endPointPollManager.registerEndpoint(_fd, _endPointDispatch, _config);
+    if (!registered) {
+      ::close(_fd);
+      _fd = 0;
+    }
+    return registered;
   }
   return {};
 }
@@ -479,14 +486,16 @@ Expected IPEndpointConnectionManager::setClosed() {
 }
 
 Expected IPEndpointConnectionManager::close() {
-  if (::close(_fd)) {
-    return setClosed();
-    return std::unexpected(
-        std::format("Shutdown attempted close endpoint name={} ",
-                    _config.name(), strerror(errno)));
+  // Already closed (fd 0 is the "no socket" sentinel, and must never be
+  // passed to ::close() as it would close stdin).
+  if (_fd == 0) {
+    return {};
   }
-
-  return setClosed();
+  const int fd = _fd;
+  // Deregister from the poll manager before releasing the descriptor.
+  setClosed();
+  ::close(fd);
+  return {};
 }
 
 } // namespace medici::sockets::live

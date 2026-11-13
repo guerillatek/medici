@@ -197,7 +197,6 @@ public:
     std::copy(nextSend.payload.begin(), nextSend.payload.end(),
               std::back_inserter(this->getOutboundBuffer()));
     _activeFinishCB = std::move(nextSend.finishCB);
-    _activeTimeBuffer = nextSend.timeBuffer;
     _asyncBytesSent = 0;
     _asyncSendInProgress = true;
     return false;
@@ -297,7 +296,6 @@ protected:
   size_t _queuedBackpressureBytes{0};
   bool _asyncSendInProgress{false};
   CallableT _activeFinishCB{};
-  std::optional<std::chrono::nanoseconds> _activeTimeBuffer{};
   std::deque<PendingAsyncSend> _pendingAsyncSends{};
 };
 } // namespace medici::sockets::live

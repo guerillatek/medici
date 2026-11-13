@@ -204,11 +204,15 @@ public:
   // IEndpointDispatch
 
   Expected resetConnection() {
-    SSL_shutdown(_sslSocket.get());
-    _sslSocket.reset();
+    if (_sslSocket) {
+      SSL_shutdown(_sslSocket.get());
+      _sslSocket.reset();
+    }
     _sslConnected = false;
     _sslState = SSLState::Disconnected;
-    return this->getConnectionManager().setClosed();
+    // Must release the descriptor: SSL_free() does not close an fd attached
+    // via SSL_set_fd(), so setClosed() alone leaks one socket per disconnect.
+    return this->getConnectionManager().close();
   }
 
   Expected send(std::string_view payload) {
