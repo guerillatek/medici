@@ -32,6 +32,7 @@ public:
   virtual Expected start() = 0;
   virtual Expected stop() = 0;
   virtual Expected pumpEvents() = 0;
+  virtual ClockNowT getClockNow() const = 0;
   virtual bool isActive() const = 0;
 };
 

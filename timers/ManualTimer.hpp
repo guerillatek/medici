@@ -14,19 +14,21 @@ public:
       : _eventQueue{eventQueue}, _action{std::move(action)},
         _duration{duration}, _timerType{timerType} {}
 
-  void start() override {
+  medici::event_queue::Expected start() override {
     if (_active) {
-      return;
+      return {};
     }
     _active = true;
     if (_timerType == TimerType::Precision) {
-      _eventQueue.postPrecisionTimedAction(_eventQueue.getClock()() + _duration,
-                                           [this]() { return runAndRePost(); });
-    } else {
-      _eventQueue.postIdleTimedAction(_eventQueue.getClock()() + _duration,
-                                      [this]() { return runAndRePost(); });
+      return _eventQueue.postPrecisionTimedAction(
+          _eventQueue.getClock()() + _duration,
+          [this]() { return runAndRePost(); });
     }
+    return _eventQueue.postIdleTimedAction(_eventQueue.getClock()() + _duration,
+                                           [this]() { return runAndRePost(); });
   }
+  bool isActive() const override { return _active; }
+
   void stop() override { _active = false; }
 
 private:

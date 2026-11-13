@@ -16,12 +16,14 @@ public:
       : ManualBase{timerType, std::forward<ActionT>(action), eventQueue,
                    duration} {}
 
-  void start() override {
+  medici::event_queue::Expected start() override {
     if (_paused) {
-      return;
+      return {};
     }
-    ManualBase::start();
+    return ManualBase::start();
   }
+
+  bool isActive() const override { return ManualBase::isActive(); }
 
   void stop() override { ManualBase::stop(); }
 

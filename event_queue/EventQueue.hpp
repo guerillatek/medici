@@ -101,9 +101,7 @@ public:
     }
     auto object = reinterpret_cast<T *>(bufferResult.value());
     std::construct_at(object, std::forward<ConstructorArgs>(args)...);
-    _preparedEntry = PostEntry{{}, [object]() {
-                                 std::destroy_at(object);
-                               }};
+    _preparedEntry = PostEntry{{}, [object]() { std::destroy_at(object); }};
     return object;
   }
 
@@ -157,6 +155,7 @@ public:
       }
       auto dataPtr = _localPayloads[_nextActionPayload].data();
       ++_nextActionPayload %= MaxProducerQueueSize;
+      ++_activeAsyncStoreEntries;
       _preparedEntry = PostEntry{{}, [this]() { --_activeAsyncStoreEntries; }};
       return dataPtr;
     }
@@ -194,6 +193,9 @@ public:
       }
       auto object = reinterpret_cast<T *>(bufferResult.value());
       std::construct_at(object, std::forward<ConstructorArgs>(args)...);
+      // getNextActionPayload() above already incremented
+      // _activeAsyncStoreEntries for this slot; just replace its deleter with
+      // one that also destroys T.
       _preparedEntry = PostEntry{{}, [object, this]() {
                                    std::destroy_at(object);
                                    --_activeAsyncStoreEntries;
@@ -358,6 +360,8 @@ public:
   bool isActive() const { return _isActive; }
 
   auto &getClock() const { return _clock; }
+
+  ClockNowT getClockNow() const override { return _clock; }
 
 private:
   Expected runEventCycle() {

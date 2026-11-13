@@ -21,7 +21,6 @@ template <SocketPayloadHandlerC IncomingPayloadHandlerT>
 class SSLLiveEndpoint : public ITcpIpEndpoint,
                         protected EndpointBase<IncomingPayloadHandlerT> {
   using EndpointBaseT = EndpointBase<IncomingPayloadHandlerT>;
-  static constexpr size_t kMaxBackpressureBytes = 10 * 1024 * 1024;
 
   struct PendingAsyncSend {
     std::string payload;
@@ -208,6 +207,7 @@ public:
     SSL_shutdown(_sslSocket.get());
     _sslSocket.reset();
     _sslConnected = false;
+    _sslState = SSLState::Disconnected;
     return this->getConnectionManager().setClosed();
   }
 
@@ -376,7 +376,9 @@ public:
             : 0;
     const auto totalBackpressureBytes =
         _queuedBackpressureBytes + activeBackpressureBytes + incomingBytes;
-    if (totalBackpressureBytes <= kMaxBackpressureBytes) {
+    const auto maxBackpressureBytes =
+        static_cast<size_t>(this->getConfig().maxBackpressureKB()) * 1024;
+    if (totalBackpressureBytes <= maxBackpressureBytes) {
       return {};
     }
 
@@ -384,7 +386,7 @@ public:
         "Backpressure queue limit exceeded on endpoint name={} total={} "
         "limit={}",
         this->getConfig().name(), totalBackpressureBytes,
-        kMaxBackpressureBytes);
+        maxBackpressureBytes);
     clearAsyncSendState();
     if (auto disconnectResult = onDisconnected(reason); !disconnectResult) {
       return std::unexpected(disconnectResult.error());

@@ -37,7 +37,9 @@ public:
 
   Expected onActive() {
     for (auto timerEntry : _registeredTimers) {
-      timerEntry->start();
+      if (auto result = timerEntry->start(); !result) {
+        return result;
+      }
     }
     if (!_onActiveHandler) {
       return {};

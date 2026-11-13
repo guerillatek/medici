@@ -20,7 +20,8 @@ enum class TimerType {
 
 class ITimer {
 public:
-  virtual void start() = 0;
+  virtual medici::event_queue::Expected start() = 0;
+  virtual bool isActive() const = 0;
   virtual void stop() = 0;
 };
 using ITimerPtr = std::unique_ptr<ITimer>;
