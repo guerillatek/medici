@@ -62,8 +62,7 @@ public:
 
   IPEndpointConfig(const IPEndpointConfigC auto &config)
       : _name{config.name()}, _host{config.host()}, _port{config.port()},
-        _interface{config.interface()},
-        _recvBufferKB{config.recvBufferKB()},
+        _interface{config.interface()}, _recvBufferKB{config.recvBufferKB()},
         _maxBackpressureKB{config.maxBackpressureKB()},
         _ioLogging{config.ioLogging()},
         _msgsPerSecondSendThrottle{config.msgsPerSecondSendThrottle()} {}
@@ -106,16 +105,19 @@ public:
   void uriPath(const std::string value) { _uriPath = value; }
 };
 
-class WSEndpointConfig : public HttpEndpointConfig {
+struct WSEndpointConfig : public HttpEndpointConfig {
   bool _perMessageDeflate{false};
+  std::optional<std::uint32_t> _inactivitySecondsPing;
 
 public:
   WSEndpointConfig() {};
-  WSEndpointConfig(const std::string &name, const std::string &host,
-                   std::uint16_t port, const std::string &uri,
-                   bool perMessageDeflate = false)
+  WSEndpointConfig(
+      const std::string &name, const std::string &host, std::uint16_t port,
+      const std::string &uri, bool perMessageDeflate = false,
+      std::optional<std::uint32_t> inactivitySecondsPing = std::nullopt)
       : HttpEndpointConfig(name, host, port, uri),
-        _perMessageDeflate{perMessageDeflate} {}
+        _perMessageDeflate{perMessageDeflate},
+        _inactivitySecondsPing{inactivitySecondsPing} {}
 
   WSEndpointConfig(const HTTPEndpointConfigC auto &config,
                    const std::string &uri = "")
@@ -126,6 +128,9 @@ public:
   }
 
   bool perMessageDeflate() const { return _perMessageDeflate; }
+  std::optional<std::uint32_t> inactivitySecondsPing() const {
+    return _inactivitySecondsPing;
+  }
 };
 
 } // namespace  medici::sockets

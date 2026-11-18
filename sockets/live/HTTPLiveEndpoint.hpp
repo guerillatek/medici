@@ -369,7 +369,9 @@ protected:
     }
 
     // File complete
-    return onSendComplete();
+    if (onSendComplete)
+      return onSendComplete();
+    return {};
   }
 
   Expected sendMultipartFiles(http::MultipartPayload mpPayload,

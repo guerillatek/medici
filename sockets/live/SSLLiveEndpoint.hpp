@@ -2,11 +2,14 @@
 
 #include "medici/sockets/live/EndpointBase.hpp"
 #include "medici/time.hpp"
+#include <cerrno>
 #include <deque>
+#include <format>
 #include <functional>
 #include <memory>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <system_error>
 
 namespace medici::sockets::live {
 
@@ -85,6 +88,9 @@ public:
 
     _sslSocket = SSL_SocketPtr{SSL_new(sslContextResult.value()),
                                [](auto *ptr) { SSL_free(ptr); }};
+    // Lets a write that hit WANT_READ/WANT_WRITE be retried from a different
+    // buffer (the async send queue) without SSL_R_BAD_WRITE_RETRY.
+    SSL_set_mode(_sslSocket.get(), SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_set_tlsext_host_name(_sslSocket.get(),
                              this->getConfig().host().c_str());
     if (SSL_set_fd(_sslSocket.get(), fd) != 1) {
@@ -170,6 +176,9 @@ public:
     }
     _sslSocket = SSL_SocketPtr{SSL_new(sslContextResult.value()),
                                [](auto *ptr) { SSL_free(ptr); }};
+    // Lets a write that hit WANT_READ/WANT_WRITE be retried from a different
+    // buffer (the async send queue) without SSL_R_BAD_WRITE_RETRY.
+    SSL_set_mode(_sslSocket.get(), SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     SSL_set_tlsext_host_name(_sslSocket.get(),
                              this->getConfig().host().c_str());
     if (SSL_set_fd(_sslSocket.get(),
@@ -232,38 +241,114 @@ public:
         !result) {
       return result;
     }
-    std::size_t offset = 0;
-    while (offset < std::size(payload)) {
-      const int bytesWritten =
-          SSL_write(_sslSocket.get(), payload.data() + offset,
-                    static_cast<int>(std::size(payload) - offset));
-      if (bytesWritten > 0) {
-        offset += static_cast<std::size_t>(bytesWritten);
-        continue;
-      }
 
-      const int sslError = SSL_get_error(_sslSocket.get(), bytesWritten);
-      if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
-        // Non-blocking socket backpressure: keep retrying until write can
-        // progress.
-        continue;
-      }
+    try {
+      std::size_t offset = 0;
+      while (offset < std::size(payload)) {
+        ERR_clear_error();
+        const int bytesWritten =
+            SSL_write(_sslSocket.get(), payload.data() + offset,
+                      static_cast<int>(std::size(payload) - offset));
+        const int savedErrno = errno;
+        if (bytesWritten > 0) {
+          offset += static_cast<std::size_t>(bytesWritten);
+          continue;
+        }
 
-      char msg[1024];
-      ERR_error_string_n(ERR_get_error(), msg, sizeof(msg));
-      return onDisconnected(std::format(
-          "SSL_write failed on endpoint, name={}, host={}, port={}, msg={}",
-          this->getConfig().name(), this->getConfig().host(),
-          this->getConfig().port(), msg));
+        const int sslError = SSL_get_error(_sslSocket.get(), bytesWritten);
+        if (sslError == SSL_ERROR_WANT_READ ||
+            sslError == SSL_ERROR_WANT_WRITE) {
+          // Socket backpressure: hand the unsent tail to the async queue
+          // instead of spinning on the event thread.
+          if (auto result = queueUnsentTail(payload.substr(offset)); !result) {
+            return result;
+          }
+          break;
+        }
+
+        return disconnectWithError(std::format(
+            "SSL_write failed on endpoint, name={}, host={}, port={}, msg={}",
+            this->getConfig().name(), this->getConfig().host(),
+            this->getConfig().port(), sslFailureReason(sslError, savedErrno)));
+      }
+    } catch (const std::exception &e) {
+      return disconnectWithError(
+          std::format("Exception during SSL_write on endpoint, name={}, "
+                      "host={}, port={}, msg={}",
+                      this->getConfig().name(), this->getConfig().host(),
+                      this->getConfig().port(), e.what()));
     }
     this->_lastSendTime = this->getConnectionManager().getClock()();
     return {};
   }
 
+  // Starts an async send for bytes whose SSL_write already hit WANT_*; the
+  // pending TLS write must be retried with the same length, so the tail is
+  // queued verbatim. onPayloadSend has already run for this payload.
+  Expected queueUnsentTail(std::string_view tail) {
+    if (auto backpressureCheck = verifyBackpressureLimit(tail.size());
+        !backpressureCheck) {
+      return backpressureCheck;
+    }
+    this->clearOutboundBuffer();
+    std::copy(tail.begin(), tail.end(),
+              std::back_inserter(this->getOutboundBuffer()));
+    _activeFinishCB = []() { return Expected{}; };
+    _asyncBytesSent = 0;
+    _asyncSendInProgress = true;
+    return postAsyncSendOrDisconnect();
+  }
+
+  // Tears the connection down, then reports the failure to the caller so a
+  // dropped payload is never mistaken for a successful send.
+  Expected disconnectWithError(const std::string &reason) {
+    if (auto result = onDisconnected(reason); !result) {
+      return std::unexpected(std::format(
+          "{}; disconnect handling also failed: {}", reason, result.error()));
+    }
+    return std::unexpected(reason);
+  }
+
+  Expected postAsyncSendOrDisconnect() {
+    if (auto result =
+            this->getConnectionManager().getEventQueue().postAsyncAction(
+                [this]() -> AsyncExpected { return processAsyncSendQueue(); });
+        !result) {
+      return disconnectWithError(std::format(
+          "Failed to queue async send on endpoint, name={}, host={}, "
+          "port={}, msg={}",
+          this->getConfig().name(), this->getConfig().host(),
+          this->getConfig().port(), result.error()));
+    }
+    return {};
+  }
+
+  // Must be called right after SSL_get_error with errno captured immediately
+  // after the failing SSL_write/SSL_read_ex; ERR_get_error() is 0 for
+  // SSL_ERROR_SYSCALL.
+  static std::string sslFailureReason(int sslError, int savedErrno) {
+    char queued[256]{};
+    if (const auto errCode = ERR_get_error(); errCode != 0) {
+      ERR_error_string_n(errCode, queued, sizeof(queued));
+    }
+    ERR_clear_error();
+    switch (sslError) {
+    case SSL_ERROR_ZERO_RETURN:
+      return "SSL_ERROR_ZERO_RETURN (peer sent close_notify)";
+    case SSL_ERROR_SYSCALL:
+      return std::format(
+          "SSL_ERROR_SYSCALL errno={} ({}) openssl='{}'", savedErrno,
+          std::generic_category().message(savedErrno), queued);
+    default:
+      return std::format("ssl_error={} openssl='{}'", sslError, queued);
+    }
+  }
+
   Expected sendAsync(std::string_view buffer, CallableT &&finishCB) {
     if (auto backpressureCheck = verifyBackpressureLimit(buffer.size());
         !backpressureCheck) {
-      return closeEndpoint(backpressureCheck.error());
+      // verifyBackpressureLimit has already disconnected the endpoint.
+      return std::unexpected(backpressureCheck.error());
     }
 
     if (auto result = this->getEventHandlers().onPayloadSend(
@@ -286,8 +371,7 @@ public:
     _asyncBytesSent = 0;
     _asyncSendInProgress = true;
 
-    return this->getConnectionManager().getEventQueue().postAsyncAction(
-        [this]() -> AsyncExpected { return processAsyncSendQueue(); });
+    return postAsyncSendOrDisconnect();
   }
 
   AsyncExpected sendAsyncCont() {
@@ -297,9 +381,11 @@ public:
                       this->getConfig().name()));
     }
 
+    ERR_clear_error();
     int bytesWritten = SSL_write(
         _sslSocket.get(), this->getOutboundBuffer().data() + _asyncBytesSent,
         this->getOutboundBuffer().size() - _asyncBytesSent);
+    const int savedErrno = errno;
 
     if (bytesWritten <= 0) [[unlikely]] {
       const int sslError = SSL_get_error(_sslSocket.get(), bytesWritten);
@@ -307,12 +393,10 @@ public:
         return false;
       }
 
-      char msg[1024];
-      ERR_error_string_n(ERR_get_error(), msg, sizeof(msg));
       auto result = onDisconnected(std::format(
           "SSL_write failed on endpoint, name={}, host={}, port={}, msg={}",
           this->getConfig().name(), this->getConfig().host(),
-          this->getConfig().port(), msg));
+          this->getConfig().port(), sslFailureReason(sslError, savedErrno)));
       if (!result) {
         return std::unexpected(result.error());
       }
@@ -322,6 +406,12 @@ public:
 
     _asyncBytesSent += bytesWritten;
     if (_asyncBytesSent == this->getOutboundBuffer().size()) {
+      if (_activeFinishCB) {
+        auto result = _activeFinishCB();
+        if (!result) {
+          return std::unexpected(result.error());
+        }
+      }
       this->clearOutboundBuffer();
       _asyncBytesSent = 0;
       return true;
@@ -389,8 +479,7 @@ public:
     auto reason = std::format(
         "Backpressure queue limit exceeded on endpoint name={} total={} "
         "limit={}",
-        this->getConfig().name(), totalBackpressureBytes,
-        maxBackpressureBytes);
+        this->getConfig().name(), totalBackpressureBytes, maxBackpressureBytes);
     clearAsyncSendState();
     if (auto disconnectResult = onDisconnected(reason); !disconnectResult) {
       return std::unexpected(disconnectResult.error());
@@ -410,10 +499,13 @@ public:
   Expected onPayloadReady(TimePoint readTime) override {
 
     int readRc = 0;
+    int savedErrno = 0;
     while (true) {
       size_t bytesRead = 0;
+      ERR_clear_error();
       readRc = SSL_read_ex(_sslSocket.get(), this->getInboundBufferWritePos(),
                            this->getInboundBufferAvailableSize(), &bytesRead);
+      savedErrno = errno;
       if (readRc == 1) [[likely]] {
         if (bytesRead == 0) {
           SSL_shutdown(_sslSocket.get());
@@ -453,34 +545,21 @@ public:
       }
     }
 
-    std::string errorMessage;
     const auto ssl_rec = SSL_get_error(_sslSocket.get(), readRc);
+    std::string errorMessage;
     switch (ssl_rec) {
-    case SSL_ERROR_WANT_READ: {
+    case SSL_ERROR_WANT_READ:
+    case SSL_ERROR_WANT_WRITE: // TLS 1.3 key update/renegotiation; retry later
+    case SSL_ERROR_NONE:
       return {};
-    } break;
 
-    case SSL_ERROR_WANT_RETRY_VERIFY: {
+    case SSL_ERROR_WANT_RETRY_VERIFY:
       errorMessage = "SSL_ERROR_WANT_RETRY_VERIFY";
-    } break;
+      break;
 
-    case SSL_ERROR_ZERO_RETURN: {
-      errorMessage = "SSL_ERROR_ZERO_RETURN";
-    } break;
-
-    case SSL_ERROR_SYSCALL: {
-      errorMessage = "SSL_ERROR_SYSCALL";
-    } break;
-
-    default: {
-      char msg[1024];
-      ERR_error_string_n(ERR_get_error(), msg, sizeof(msg));
-      errorMessage = msg;
-    } break;
-
-    case SSL_ERROR_NONE: {
-      return {};
-    } break;
+    default:
+      errorMessage = sslFailureReason(ssl_rec, savedErrno);
+      break;
     };
     this->getConnectionManager().close();
     _sslSocket.reset();

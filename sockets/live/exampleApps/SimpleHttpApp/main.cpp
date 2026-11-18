@@ -78,7 +78,11 @@ int main() {
     return Expected{};
   });
 
-  runContextManager.startAllThreads();
+  runContextManager.startAllThreads([](const std::string &threadName,
+                                       const std::exception &e) {
+    std::cerr << std::format("Exception in thread {}: {}", threadName, e.what())
+              << "\n";
+  });
 
   return 0;
 }

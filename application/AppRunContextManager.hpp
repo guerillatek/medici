@@ -8,6 +8,9 @@
 #include "medici/sockets/live/IPEndpointPollManager.hpp"
 #include "medici/sockets/live/LiveSocketFactory.hpp"
 
+#include <cerrno>
+#include <csignal>
+#include <cstring>
 #include <format>
 #include <map>
 #include <memory>
@@ -16,6 +19,9 @@
 #include <vector>
 
 namespace medici::application {
+
+using ThreadExceptionHandler =
+    std::function<void(const std::string &threadName, const std::exception &e)>;
 
 class IPEndpointPollManagerWithShmSupport
     : public medici::sockets::live::IPEndpointPollManager {
@@ -140,21 +146,39 @@ public:
     return {};
   }
 
-  Expected startAllThreads() {
+  Expected startAllThreads(ThreadExceptionHandler exceptionHandler) {
+    // Disposition is process-wide, so set it before any context thread starts.
+    // Without it a write to a peer-closed socket (SSL_write/send) raises
+    // SIGPIPE and terminates the process instead of returning EPIPE.
+    if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+      return std::unexpected(std::string{std::format(
+          "Failed to ignore SIGPIPE: {}", std::strerror(errno))});
+    }
     try {
       for (auto &entry : _contextLookup) {
         auto threadName = entry.first;
         auto context = entry.second.context;
         _threadsByName.emplace(
-            threadName, std::jthread{[context, threadName]() {
+            threadName, std::jthread{[context, threadName, exceptionHandler]() {
               // Truncated to 15 chars, the pthread name length limit; used
               // by CrashHandler to identify the thread in a crash dump.
               pthread_setname_np(pthread_self(),
                                  threadName.substr(0, 15).c_str());
-              if (auto result = context->start(); !result) {
-                std::cerr << std::format("Event Error on thread {}: {}",
-                                         threadName, result.error())
-                          << std::endl;
+              try {
+                if (auto result = context->start(); !result) {
+                  std::cerr << std::format("Event Error on thread {}: {}",
+                                           threadName, result.error())
+                            << std::endl;
+                  if (exceptionHandler) {
+                    exceptionHandler(threadName, std::runtime_error(
+                        std::format("Event Error on thread {}: {}", threadName, result.error())));
+                  }
+                }
+
+              } catch (const std::exception &e) {
+                if (exceptionHandler) {
+                  exceptionHandler(threadName, e);
+                }
               }
             }});
         if (entry.second.cpu) {
