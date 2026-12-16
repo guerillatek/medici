@@ -12,5 +12,6 @@ class IAppContext {
 public:
   virtual Expected start() = 0;
   virtual Expected stop() = 0;
+  virtual bool isLive() const = 0;
 };
 } // namespace medici::application

@@ -18,6 +18,7 @@ concept IPAppRunContextC = requires(T t) {
   { t.getEventQueue() } -> event_queue::EventQueueC;
   { t.getClock() } -> ClockNowC;
   { t.getTimerFactory() } -> timers::TimerFactoryC;
+  { t.isLive() } -> std::convertible_to<bool>;
 };
 
 template <typename T>

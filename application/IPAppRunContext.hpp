@@ -77,6 +77,9 @@ public:
 
   Expected stop() override { return _eventQueue.stop(); }
 
+  // IP run contexts drive real network endpoints off the wall clock.
+  bool isLive() const override { return true; }
+
   auto &getClock() const { return _clock; }
 
   ClockNowT _clock;
