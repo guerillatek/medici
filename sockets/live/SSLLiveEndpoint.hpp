@@ -406,12 +406,9 @@ public:
 
     _asyncBytesSent += bytesWritten;
     if (_asyncBytesSent == this->getOutboundBuffer().size()) {
-      if (_activeFinishCB) {
-        auto result = _activeFinishCB();
-        if (!result) {
-          return std::unexpected(result.error());
-        }
-      }
+      // The finish callback is invoked exactly once by processAsyncSendQueue
+      // after this returns true; invoking it here as well double-fires it,
+      // which re-sends the first chunk of file-backed responses.
       this->clearOutboundBuffer();
       _asyncBytesSent = 0;
       return true;

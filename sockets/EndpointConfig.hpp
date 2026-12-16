@@ -56,7 +56,7 @@ public:
       std::optional<std::uint32_t> messagesPerSecond = std::nullopt)
       : _name{name}, _host{host}, _port{port}, _interface{interface},
         _recvBufferKB{recvBufferKB}, _ioLogging{ioLogging},
-        _msgsPerSecondSendThrottle{0}
+        _msgsPerSecondSendThrottle{messagesPerSecond}
 
   {}
 
