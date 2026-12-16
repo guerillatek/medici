@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <boost/lockfree/spsc_queue.hpp>
 #include <concepts>
+#include <cstddef>
 #include <deque>
 #include <expected>
 #include <iostream>
@@ -42,12 +44,18 @@ using PayloadPtr = std::uint8_t *;
 using ExpectedBuffer = std::expected<PayloadPtr, std::string>;
 template <typename T> using ExpectedObject = std::expected<T *, std::string>;
 
+template <std::size_t PayloadSize>
+struct alignas(std::max_align_t) PayloadEntry {
+  std::array<std::uint8_t, PayloadSize> bytes;
+
+  auto data() noexcept { return bytes.data(); }
+};
+
 template <std::uint32_t PayloadSize, std::uint32_t MaxProducerQueueSize>
 class ThreadSpecificQueue {
 public:
   using QueueT = boost::lockfree::spsc_queue<
       PostEntry, boost::lockfree::capacity<MaxProducerQueueSize>>;
-  using PayloadEntry = std::array<std::uint8_t, PayloadSize>;
 
   void push(CallableC auto &&action) {
     if (_preparedEntry) {
@@ -90,6 +98,9 @@ public:
 
   template <typename T, typename... ConstructorArgs>
   ExpectedObject<T> getNextActionObject(ConstructorArgs &&...args) {
+    static_assert(alignof(T) <= alignof(PayloadEntry<PayloadSize>),
+                  "Requested action object type exceeds queue entry payload "
+                  "alignment");
     if constexpr (sizeof(T) > PayloadSize) {
       static_assert(false,
                     "Requested action object type exceeds size of queue entry "
@@ -109,7 +120,7 @@ private:
   size_t _nextActionPayload{};
   std::optional<PostEntry> _preparedEntry{};
   QueueT _queue;
-  std::array<PayloadEntry, MaxProducerQueueSize> _localPayloads;
+  std::array<PayloadEntry<PayloadSize>, MaxProducerQueueSize> _localPayloads;
 };
 
 template <typename EndpointEventPollMgrT, ClockNowC ClockT,
@@ -169,6 +180,9 @@ public:
 
   template <typename T, typename... ConstructorArgs>
   ExpectedObject<T> getNextActionObject(ConstructorArgs &&...args) {
+    static_assert(alignof(T) <= alignof(PayloadEntry<PayloadSize>),
+                  "Requested action object type exceeds queue entry payload "
+                  "alignment");
     if (!_activeThreadId || (std::this_thread::get_id() == *_activeThreadId)) {
       if constexpr (sizeof(T) > PayloadSize) {
         static_assert(
@@ -355,14 +369,17 @@ public:
     }
     return result;
   }
+
   Expected stop() {
     if (!_activeThreadId) {
       return std::unexpected(std::format(
           "Invalid stop request. Event queue[{}] is not active", _queueName));
     }
-    _activeThreadId.reset();
-    _isActive = false;
-    return {};
+    return postAction([this]() {
+      _activeThreadId.reset();
+      _isActive = false;
+      return Expected{};
+    });
   }
 
   Expected pumpEvents() {
@@ -556,8 +573,7 @@ private:
   std::atomic<size_t> _activeProducers{0};
   std::chrono::microseconds _inActivitySleepDuration;
   size_t _nextActionPayload{0};
-  using PayloadEntry = std::array<std::uint8_t, PayloadSize>;
-  std::array<PayloadEntry, MaxProducerQueueSize> _localPayloads;
+  std::array<PayloadEntry<PayloadSize>, MaxProducerQueueSize> _localPayloads;
   std::optional<PostEntry> _preparedEntry{};
   std::uint32_t _activeAsyncStoreEntries{0};
 };
