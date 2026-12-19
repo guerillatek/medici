@@ -9,5 +9,5 @@ object in the queue's reusable payload pool. Move the pointer into the action
 that uses it; the object is destroyed and its slot becomes reusable when the
 pointer releases it, including if the action is discarded. Allocation can
 fail when the pool is full or a producer cannot be registered. Callers may
-use `getQueueActionObject<T>` with an error-reporting callback to obtain a
-heap-allocated fallback when allocation fails.
+use `getQueueActionObject<T>` to obtain a heap-allocated fallback; its
+callback reports producer-registration errors, but not pool exhaustion.

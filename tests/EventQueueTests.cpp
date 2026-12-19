@@ -407,6 +407,61 @@ BOOST_AUTO_TEST_CASE(OBJECT_OUTLIVES_QUEUE_AND_FAILED_ACTION) {
   BOOST_CHECK_EQUAL(destroyed, 2);
 }
 
+BOOST_AUTO_TEST_CASE(OBJECT_FALLBACK_REPORTS_ONLY_PRODUCER_ERRORS) {
+  using namespace medici::event_queue;
+  using Queue = EventQueue<medici::tests::MockEndpointEventPollMgr,
+                           medici::tests::TestClock, 128, 1>;
+  Queue queue{"small", endpointPollMgr, medici::tests::TestClock{currentTime},
+              1, std::chrono::microseconds{0}};
+  std::atomic<bool> ready{false};
+  std::atomic<bool> done{false};
+  std::string poolError;
+  std::string registrationError;
+  bool poolFallbackValid = false;
+  bool registrationFallbackValid = false;
+
+  BOOST_REQUIRE(queue.postAsyncAction([&]() -> AsyncExpected {
+    if (!done.load()) {
+      return false;
+    }
+    if (auto result = queue.stop(); !result) {
+      return std::unexpected(result.error());
+    }
+    return true;
+  }));
+  std::thread registered([&] {
+    while (!queue.isActive()) {
+      std::this_thread::yield();
+    }
+    auto pooled = queue.getNextActionObject<int>(1);
+    auto fallback = queue.getQueueActionObject<int>(
+        [&](const std::string &error) { poolError = error; }, 2);
+    poolFallbackValid = pooled && **pooled == 1 && *fallback == 2;
+    ready.store(true);
+    while (!done.load()) {
+      std::this_thread::yield();
+    }
+  });
+  std::thread unregistered([&] {
+    while (!ready.load()) {
+      std::this_thread::yield();
+    }
+    auto fallback = queue.getQueueActionObject<int>(
+        [&](const std::string &error) { registrationError = error; }, 3);
+    registrationFallbackValid = *fallback == 3;
+    done.store(true);
+  });
+
+  auto result = queue.start();
+  registered.join();
+  unregistered.join();
+  BOOST_REQUIRE(result);
+  BOOST_CHECK(poolFallbackValid);
+  BOOST_CHECK(poolError.empty());
+  BOOST_CHECK(registrationFallbackValid);
+  BOOST_CHECK(registrationError.find("No producers") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(OBJECT_CONSTRUCTION_FAILURE_AND_DISCARDED_ACTION) {
   using namespace medici::event_queue;
   int destroyed = 0;

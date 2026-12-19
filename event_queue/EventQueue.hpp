@@ -204,6 +204,11 @@ class EventQueue : public IEventQueue {
       std::priority_queue<PrioritizedCallable, std::vector<PrioritizedCallable>,
                           std::greater<PrioritizedCallable>>;
 
+  struct ObjectAllocationError {
+    std::string message;
+    bool producerRegistrationFailed;
+  };
+
 public:
   EventQueue(const std::string &queueName,
              EndpointEventPollMgrT &endpointEventPollMgr, const ClockT &clock,
@@ -246,6 +251,34 @@ public:
 
   template <typename T, typename... ConstructorArgs>
   ExpectedObject<T> getNextActionObject(ConstructorArgs &&...args) {
+    auto result =
+        getNextActionObjectImpl<T>(std::forward<ConstructorArgs>(args)...);
+    if (!result) {
+      return std::unexpected(std::move(result.error().message));
+    }
+    return std::move(*result);
+  }
+
+  template <typename T, typename Alert, typename... ConstructorArgs>
+    requires std::invocable<Alert, const std::string &> &&
+             std::same_as<std::invoke_result_t<Alert, const std::string &>,
+                          void>
+  ObjectPtr<T> getQueueActionObject(Alert &&alert, ConstructorArgs &&...args) {
+    auto result =
+        getNextActionObjectImpl<T>(std::forward<ConstructorArgs>(args)...);
+    if (result) {
+      return std::move(*result);
+    }
+    if (result.error().producerRegistrationFailed) {
+      std::forward<Alert>(alert)(result.error().message);
+    }
+    return ObjectPtr<T>{new T(std::forward<ConstructorArgs>(args)...)};
+  }
+
+private:
+  template <typename T, typename... ConstructorArgs>
+  std::expected<ObjectPtr<T>, ObjectAllocationError>
+  getNextActionObjectImpl(ConstructorArgs &&...args) {
     static_assert(alignof(T) <= alignof(PayloadEntry<PayloadSize>),
                   "Requested action object type exceeds queue entry payload "
                   "alignment");
@@ -258,40 +291,31 @@ public:
       auto result = constructPayloadObject<T>(
           _payloads, std::forward<ConstructorArgs>(args)...);
       if (!result) {
-        return std::unexpected(std::format("Error on event queue[{}]. {}",
-                                           _queueName, result.error()));
+        return std::unexpected(
+            ObjectAllocationError{std::format("Error on event queue[{}]. {}",
+                                              _queueName, result.error()),
+                                  false});
       }
-      return result;
+      return std::move(*result);
     }
     auto findResult = getThreadProducerQueueEntry();
     if (!findResult) {
-      return std::unexpected(findResult.error());
+      return std::unexpected(ObjectAllocationError{findResult.error(), true});
     }
     auto &targetQueueEntry = findResult.value();
     auto result =
         targetQueueEntry->producerQueue.template getNextActionObject<T>(
             std::forward<ConstructorArgs>(args)...);
     if (!result) {
-      return std::unexpected(std::format("Error on event queue[{}]. {}",
-                                         _queueName, result.error()));
+      return std::unexpected(
+          ObjectAllocationError{std::format("Error on event queue[{}]. {}",
+                                            _queueName, result.error()),
+                                false});
     }
-    return result;
+    return std::move(*result);
   }
 
-  template <typename T, typename Alert, typename... ConstructorArgs>
-    requires std::invocable<Alert, const std::string &> &&
-             std::same_as<std::invoke_result_t<Alert, const std::string &>,
-                          void>
-  ObjectPtr<T> getQueueActionObject(Alert &&alert, ConstructorArgs &&...args) {
-    auto result =
-        getNextActionObject<T>(std::forward<ConstructorArgs>(args)...);
-    if (result) {
-      return std::move(*result);
-    }
-    std::forward<Alert>(alert)(result.error());
-    return ObjectPtr<T>{new T(std::forward<ConstructorArgs>(args)...)};
-  }
-
+public:
   template <CallableC T> Expected postAction(T &&action) {
     if constexpr (!std::copy_constructible<std::decay_t<T>>) {
       // PostEntry uses std::function and the SPSC queue copies its entries.
