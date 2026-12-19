@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <boost/lockfree/spsc_queue.hpp>
 #include <concepts>
 #include <cstddef>
 #include <deque>
 #include <expected>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <queue>
 #include <ranges>
@@ -42,14 +44,75 @@ private:
 
 using PayloadPtr = std::uint8_t *;
 using ExpectedBuffer = std::expected<PayloadPtr, std::string>;
-template <typename T> using ExpectedObject = std::expected<T *, std::string>;
+
+template <typename T> struct PayloadDeleter {
+  std::shared_ptr<std::atomic<bool>> occupied;
+
+  void operator()(T *object) const {
+    if (occupied) {
+      std::destroy_at(object);
+      occupied->store(false, std::memory_order_release);
+    } else {
+      delete object;
+    }
+  }
+};
+
+template <typename T> using ObjectPtr = std::unique_ptr<T, PayloadDeleter<T>>;
+template <typename T>
+using ExpectedObject = std::expected<ObjectPtr<T>, std::string>;
 
 template <std::size_t PayloadSize>
 struct alignas(std::max_align_t) PayloadEntry {
   std::array<std::uint8_t, PayloadSize> bytes;
+  std::atomic<bool> occupied{false};
 
   auto data() noexcept { return bytes.data(); }
 };
+
+template <std::size_t PayloadSize, std::size_t Capacity> class PayloadPool {
+public:
+  using Entry = PayloadEntry<PayloadSize>;
+
+  PayloadPool() {}
+
+  Entry *acquire() {
+    for (std::size_t i = 0; i < Capacity; ++i) {
+      auto &entry = _entries[_next];
+      _next = (_next + 1) % Capacity;
+      bool available = false;
+      if (entry.occupied.compare_exchange_strong(available, true,
+                                                 std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+private:
+  static_assert(Capacity > 0);
+  std::array<Entry, Capacity> _entries;
+  std::size_t _next{};
+};
+
+template <typename T, typename Pool, typename... ConstructorArgs>
+ExpectedObject<T> constructPayloadObject(const std::shared_ptr<Pool> &pool,
+                                         ConstructorArgs &&...args) {
+  auto *entry = pool->acquire();
+  if (!entry) {
+    return std::unexpected("Action payload store has reached capacity");
+  }
+  auto occupied = std::shared_ptr<std::atomic<bool>>(pool, &entry->occupied);
+  try {
+    auto *object = std::construct_at(reinterpret_cast<T *>(entry->data()),
+                                     std::forward<ConstructorArgs>(args)...);
+    return ObjectPtr<T>{object, PayloadDeleter<T>{std::move(occupied)}};
+  } catch (...) {
+    occupied->store(false, std::memory_order_release);
+    throw;
+  }
+}
 
 template <std::uint32_t PayloadSize, std::uint32_t MaxProducerQueueSize>
 class ThreadSpecificQueue {
@@ -86,14 +149,20 @@ public:
     while (!_queue.write_available())
       ;
     if (_preparedEntry) {
-      _preparedEntry.reset();
       return std::unexpected(
           "Action payload already engaged for next queue entry");
     }
-    auto dataPtr = _localPayloads[_nextActionPayload].data();
-    ++_nextActionPayload %= MaxProducerQueueSize;
-    _preparedEntry = PostEntry{{}, {}};
-    return dataPtr;
+    auto *entry = _payloads->acquire();
+    if (!entry) {
+      return std::unexpected("Action payload store has reached capacity");
+    }
+    auto occupied =
+        std::shared_ptr<std::atomic<bool>>(_payloads, &entry->occupied);
+    _preparedEntry =
+        PostEntry{{}, [occupied]() {
+                    occupied->store(false, std::memory_order_release);
+                  }};
+    return entry->data();
   }
 
   template <typename T, typename... ConstructorArgs>
@@ -106,21 +175,15 @@ public:
                     "Requested action object type exceeds size of queue entry "
                     "payload");
     }
-    auto bufferResult = getNextActionPayload();
-    if (!bufferResult) {
-      return std::unexpected(bufferResult.error());
-    }
-    auto object = reinterpret_cast<T *>(bufferResult.value());
-    std::construct_at(object, std::forward<ConstructorArgs>(args)...);
-    _preparedEntry = PostEntry{{}, [object]() { std::destroy_at(object); }};
-    return object;
+    return constructPayloadObject<T>(_payloads,
+                                     std::forward<ConstructorArgs>(args)...);
   }
 
 private:
-  size_t _nextActionPayload{};
+  std::shared_ptr<PayloadPool<PayloadSize, MaxProducerQueueSize>> _payloads =
+      std::make_shared<PayloadPool<PayloadSize, MaxProducerQueueSize>>();
   std::optional<PostEntry> _preparedEntry{};
   QueueT _queue;
-  std::array<PayloadEntry<PayloadSize>, MaxProducerQueueSize> _localPayloads;
 };
 
 template <typename EndpointEventPollMgrT, ClockNowC ClockT,
@@ -158,17 +221,20 @@ public:
             "Action payload already engaged for next queue[{}] entry",
             _queueName));
       }
-      if (_activeAsyncStoreEntries == MaxProducerQueueSize) {
+      auto *entry = _payloads->acquire();
+      if (!entry) {
         return std::unexpected(std::format(
             "Local Async store on event queue[{}] has reached capacity "
             "Next action payload cannot be allocated",
             _queueName));
       }
-      auto dataPtr = _localPayloads[_nextActionPayload].data();
-      ++_nextActionPayload %= MaxProducerQueueSize;
-      ++_activeAsyncStoreEntries;
-      _preparedEntry = PostEntry{{}, [this]() { --_activeAsyncStoreEntries; }};
-      return dataPtr;
+      auto occupied =
+          std::shared_ptr<std::atomic<bool>>(_payloads, &entry->occupied);
+      _preparedEntry =
+          PostEntry{{}, [occupied]() {
+                      occupied->store(false, std::memory_order_release);
+                    }};
+      return entry->data();
     }
     auto findResult = getThreadProducerQueueEntry();
     if (!findResult) {
@@ -189,32 +255,13 @@ public:
             false, "Requested action object type exceeds size of queue entry "
                    "payload");
       }
-      if (_preparedEntry) {
-        return std::unexpected(std::format(
-            "Next Action object already engaged for next queue[{}] entry",
-            _queueName));
+      auto result = constructPayloadObject<T>(
+          _payloads, std::forward<ConstructorArgs>(args)...);
+      if (!result) {
+        return std::unexpected(std::format("Error on event queue[{}]. {}",
+                                           _queueName, result.error()));
       }
-      if (_activeAsyncStoreEntries == MaxProducerQueueSize) {
-        return std::unexpected(
-            std::format("Local reusable async store on event queue[{}] has "
-                        "reached capacity "
-                        "Next action object cannot be allocated",
-                        _queueName));
-      }
-      auto bufferResult = getNextActionPayload();
-      if (!bufferResult) {
-        return std::unexpected(bufferResult.error());
-      }
-      auto object = reinterpret_cast<T *>(bufferResult.value());
-      std::construct_at(object, std::forward<ConstructorArgs>(args)...);
-      // getNextActionPayload() above already incremented
-      // _activeAsyncStoreEntries for this slot; just replace its deleter with
-      // one that also destroys T.
-      _preparedEntry = PostEntry{{}, [object, this]() {
-                                   std::destroy_at(object);
-                                   --_activeAsyncStoreEntries;
-                                 }};
-      return object;
+      return result;
     }
     auto findResult = getThreadProducerQueueEntry();
     if (!findResult) {
@@ -231,26 +278,48 @@ public:
     return result;
   }
 
+  template <typename T, typename Alert, typename... ConstructorArgs>
+    requires std::invocable<Alert, const std::string &> &&
+             std::same_as<std::invoke_result_t<Alert, const std::string &>,
+                          void>
+  ObjectPtr<T> getQueueActionObject(Alert &&alert, ConstructorArgs &&...args) {
+    auto result =
+        getNextActionObject<T>(std::forward<ConstructorArgs>(args)...);
+    if (result) {
+      return std::move(*result);
+    }
+    std::forward<Alert>(alert)(result.error());
+    return ObjectPtr<T>{new T(std::forward<ConstructorArgs>(args)...)};
+  }
+
   template <CallableC T> Expected postAction(T &&action) {
-    if (!_activeThreadId || (std::this_thread::get_id() == *_activeThreadId)) {
-      if (_preparedEntry) {
-        _preparedEntry->action = std::move(action);
-        _localEventQueue.emplace_back(*_preparedEntry);
-        _preparedEntry.reset();
+    if constexpr (!std::copy_constructible<std::decay_t<T>>) {
+      // PostEntry uses std::function and the SPSC queue copies its entries.
+      auto sharedAction =
+          std::make_shared<std::decay_t<T>>(std::forward<T>(action));
+      return postAction([sharedAction]() { return (*sharedAction)(); });
+    } else {
+      if (!_activeThreadId ||
+          (std::this_thread::get_id() == *_activeThreadId)) {
+        if (_preparedEntry) {
+          _preparedEntry->action = std::move(action);
+          _localEventQueue.emplace_back(*_preparedEntry);
+          _preparedEntry.reset();
+          return {};
+        }
+
+        _localEventQueue.emplace_back(PostEntry{std::move(action), {}});
+
         return {};
       }
-
-      _localEventQueue.emplace_back(PostEntry{std::move(action), {}});
-
+      auto findResult = getThreadProducerQueueEntry();
+      if (!findResult) {
+        return std::unexpected(findResult.error());
+      }
+      auto &targetQueueEntry = findResult.value();
+      targetQueueEntry->producerQueue.push(CallableT{std::move(action)});
       return {};
     }
-    auto findResult = getThreadProducerQueueEntry();
-    if (!findResult) {
-      return std::unexpected(findResult.error());
-    }
-    auto &targetQueueEntry = findResult.value();
-    targetQueueEntry->producerQueue.push(CallableT{std::move(action)});
-    return {};
   }
 
   template <CallableC T> Expected dispatchAction(T &&action) {
@@ -307,6 +376,9 @@ public:
   template <CallableC T>
   Expected postPrecisionTimedAction(TimePoint timePoint, T &&action) {
     if (_preparedEntry) {
+      if (_preparedEntry->payloadDeleteFunction) {
+        _preparedEntry->payloadDeleteFunction();
+      }
       _preparedEntry.reset();
       return std::unexpected(
           std::format("Error on queue[{}], Thread local payloads are not "
@@ -572,10 +644,9 @@ private:
   std::atomic<bool> _isActive{false};
   std::atomic<size_t> _activeProducers{0};
   std::chrono::microseconds _inActivitySleepDuration;
-  size_t _nextActionPayload{0};
-  std::array<PayloadEntry<PayloadSize>, MaxProducerQueueSize> _localPayloads;
+  std::shared_ptr<PayloadPool<PayloadSize, MaxProducerQueueSize>> _payloads =
+      std::make_shared<PayloadPool<PayloadSize, MaxProducerQueueSize>>();
   std::optional<PostEntry> _preparedEntry{};
-  std::uint32_t _activeAsyncStoreEntries{0};
 };
 
 } // namespace medici::event_queue

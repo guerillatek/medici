@@ -31,6 +31,16 @@ struct TestClock {
   TimePoint &_currentTime;
 };
 
+struct TrackedPayload {
+  explicit TrackedPayload(int &destroyed) : destroyed{destroyed} {}
+  ~TrackedPayload() { ++destroyed; }
+  int &destroyed;
+};
+
+struct ThrowingPayload {
+  ThrowingPayload() { throw std::runtime_error("construction failed"); }
+};
+
 struct EventQueueTestHarness {
   MockEndpointEventPollMgr endpointPollMgr{};
   using EventQueueT =
@@ -222,12 +232,16 @@ BOOST_AUTO_TEST_CASE(MULTI_PRODUCER_PAYLOAD_RUN_TEST) {
     for (int n = 0; n != 1000; ++n) {
       auto expectedObject =
           _eventQueue.getNextActionObject<std::array<char, 20>>();
+      if (!expectedObject) {
+        throw std::runtime_error(expectedObject.error());
+      }
       sprintf(expectedObject.value()->data(), "%d", distrib(gen));
-      _eventQueue.postAction([&payload = *expectedObject.value(), this]() {
-        // This code runs on the main(consuming) thread
-        insertSorted(payload.data());
-        return Expected{};
-      });
+      _eventQueue.postAction(
+          [payload = std::move(expectedObject.value()), this]() {
+            // This code runs on the main(consuming) thread
+            insertSorted(payload->data());
+            return Expected{};
+          });
       std::this_thread::sleep_for(
           std::chrono::microseconds{distrib(gen) % 100});
     }
@@ -325,6 +339,117 @@ BOOST_AUTO_TEST_CASE(DISPATCH_ACTION_TEST) {
   BOOST_CHECK(inlineDispatched);
   BOOST_CHECK(deferredDispatched);
   BOOST_CHECK(deferredThreadId == hostThreadId);
+}
+
+BOOST_AUTO_TEST_CASE(OBJECT_OWNERSHIP_AND_SLOT_REUSE) {
+  using namespace medici::event_queue;
+  using Queue = EventQueue<medici::tests::MockEndpointEventPollMgr,
+                           medici::tests::TestClock, 128, 2>;
+  Queue queue{"small", endpointPollMgr, medici::tests::TestClock{currentTime},
+              0, std::chrono::microseconds{0}};
+  int destroyed = 0;
+  auto first =
+      queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+  auto second =
+      queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+  BOOST_REQUIRE(first);
+  BOOST_REQUIRE(second);
+  BOOST_CHECK(
+      !queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed));
+
+  first->reset();
+  BOOST_CHECK_EQUAL(destroyed, 1);
+  auto third =
+      queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+  BOOST_REQUIRE(third);
+  BOOST_CHECK(second->get() != third->get());
+
+  ObjectPtr<medici::tests::TrackedPayload> retained;
+  BOOST_REQUIRE(queue.postAction(
+      [object = std::move(*third), &retained]() mutable -> Expected {
+        retained = std::move(object);
+        return {};
+      }));
+  BOOST_REQUIRE(queue.pumpEvents());
+  BOOST_CHECK_EQUAL(destroyed, 1);
+  BOOST_CHECK(
+      !queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed));
+  retained.reset();
+  BOOST_CHECK_EQUAL(destroyed, 2);
+  BOOST_CHECK(
+      queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed));
+}
+
+BOOST_AUTO_TEST_CASE(OBJECT_OUTLIVES_QUEUE_AND_FAILED_ACTION) {
+  using namespace medici::event_queue;
+  int destroyed = 0;
+  ObjectPtr<medici::tests::TrackedPayload> retained;
+  {
+    using Queue = EventQueue<medici::tests::MockEndpointEventPollMgr,
+                             medici::tests::TestClock, 128, 2>;
+    Queue queue{"small", endpointPollMgr, medici::tests::TestClock{currentTime},
+                0, std::chrono::microseconds{0}};
+    auto first =
+        queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+    auto second =
+        queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+    BOOST_REQUIRE(first);
+    BOOST_REQUIRE(second);
+    retained = std::move(*first);
+    BOOST_REQUIRE(queue.postAction([object = std::move(*second)]() -> Expected {
+      return std::unexpected("failed action");
+    }));
+    BOOST_CHECK(!queue.pumpEvents());
+    BOOST_CHECK_EQUAL(destroyed, 1);
+  }
+  BOOST_CHECK_EQUAL(destroyed, 1);
+  retained.reset();
+  BOOST_CHECK_EQUAL(destroyed, 2);
+}
+
+BOOST_AUTO_TEST_CASE(OBJECT_CONSTRUCTION_FAILURE_AND_DISCARDED_ACTION) {
+  using namespace medici::event_queue;
+  int destroyed = 0;
+  {
+    using Queue = EventQueue<medici::tests::MockEndpointEventPollMgr,
+                             medici::tests::TestClock, 128, 1>;
+    Queue queue{"small", endpointPollMgr, medici::tests::TestClock{currentTime},
+                0, std::chrono::microseconds{0}};
+    BOOST_CHECK_THROW(
+        queue.getNextActionObject<medici::tests::ThrowingPayload>(),
+        std::runtime_error);
+    auto object =
+        queue.getNextActionObject<medici::tests::TrackedPayload>(destroyed);
+    BOOST_REQUIRE(object);
+    BOOST_REQUIRE(queue.postAction(
+        [object = std::move(*object)]() -> Expected { return {}; }));
+  }
+  BOOST_CHECK_EQUAL(destroyed, 1);
+}
+
+BOOST_AUTO_TEST_CASE(OBJECT_INLINE_DISPATCH) {
+  using namespace medici::event_queue;
+  int destroyed = 0;
+  bool called = false;
+  BOOST_REQUIRE(_eventQueue.postAction([&, this]() -> Expected {
+    auto object =
+        _eventQueue.getNextActionObject<medici::tests::TrackedPayload>(
+            destroyed);
+    if (!object) {
+      return std::unexpected(object.error());
+    }
+    auto result = _eventQueue.dispatchAction(
+        [object = std::move(*object), &called]() -> Expected {
+          called = true;
+          return {};
+        });
+    BOOST_CHECK_EQUAL(destroyed, 1);
+    return result;
+  }));
+  BOOST_REQUIRE(
+      _eventQueue.postAction([this]() { return _eventQueue.stop(); }));
+  BOOST_REQUIRE(_eventQueue.start());
+  BOOST_CHECK(called);
 }
 
 BOOST_AUTO_TEST_SUITE_END();

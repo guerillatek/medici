@@ -151,8 +151,8 @@ public:
     // Without it a write to a peer-closed socket (SSL_write/send) raises
     // SIGPIPE and terminates the process instead of returning EPIPE.
     if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
-      return std::unexpected(std::string{std::format(
-          "Failed to ignore SIGPIPE: {}", std::strerror(errno))});
+      return std::unexpected(std::string{
+          std::format("Failed to ignore SIGPIPE: {}", std::strerror(errno))});
     }
     try {
       for (auto &entry : _contextLookup) {
@@ -164,20 +164,15 @@ public:
               // by CrashHandler to identify the thread in a crash dump.
               pthread_setname_np(pthread_self(),
                                  threadName.substr(0, 15).c_str());
-              try {
-                if (auto result = context->start(); !result) {
-                  std::cerr << std::format("Event Error on thread {}: {}",
-                                           threadName, result.error())
-                            << std::endl;
-                  if (exceptionHandler) {
-                    exceptionHandler(threadName, std::runtime_error(
-                        std::format("Event Error on thread {}: {}", threadName, result.error())));
-                  }
-                }
-
-              } catch (const std::exception &e) {
+              if (auto result = context->start(); !result) {
+                std::cerr << std::format("Event Error on thread {}: {}",
+                                         threadName, result.error())
+                          << std::endl;
                 if (exceptionHandler) {
-                  exceptionHandler(threadName, e);
+                  exceptionHandler(threadName,
+                                   std::runtime_error(std::format(
+                                       "Event Error on thread {}: {}",
+                                       threadName, result.error())));
                 }
               }
             }});
